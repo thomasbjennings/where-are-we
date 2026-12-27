@@ -334,6 +334,7 @@ const STATE_PACKS = [
   {
     code: "NY",
     pop: { url: C20_PCS + "1/query", where: "STATE='36'", key: "ny_pop:v1" },
+    villagePop: { url: C20_PCS + "4/query", where: "STATE='36'", key: "ny_vlgpop:v1" },
     // NYSED's own service (fresher + more precise than Census for this).
     schoolDist: {
       distUrl: "https://gisservices.its.ny.gov/arcgis/rest/services/NYS_Schools/FeatureServer/18/query",
@@ -1033,13 +1034,14 @@ function resolvePack(pack, lon, lat) {
       name: village.name,
       county: county ? county.base : "",
       state: pack.code,
-      pop: null,
+      pop: typeof village.pop === "number" ? village.pop : null,
+      popRank: village.popRank, popOf: village.popOf,
       sqmi: village.sqmi,
       sqmiRank: village.sqmiRank, sqmiOf: village.sqmiOf,
       src: "census boundary",
       extraLines,
       geo: village.geo,
-      selfRef: village, nbrSource: S.village.features
+      selfRef: village, nbrSource: S.village.features, hostRef: muni
     };
   }
   if (muni) {
@@ -1139,7 +1141,11 @@ function nyDistrictLines(dist, schoolsIdx) {
 /* NYC's ~32 geographic school districts govern K-8; high school admission is
    citywide choice, not zoned — so a district-to-high-school join would be
    meaningless there. Reuses the same NYC bbox as the neighborhood overlay. */
-function inNyc(lon, lat) {
+const NYC_COUNTIES = new Set(["bronx", "kings", "new york", "queens", "richmond"]);
+function inNyc(lon, lat, county) {
+  // The box spills into western Nassau (Great Neck, Floral Park, Lawrence…),
+  // so go by county whenever it is known.
+  if (county) return NYC_COUNTIES.has(county.toLowerCase());
   const ov = HOOD_OVERLAYS.find(o => o.id === "nyc");
   return !!ov && inBbox(ov.bbox, lon, lat);
 }
@@ -1423,9 +1429,10 @@ function setStatesStatus(t) { sStates = t; renderStatusAll(); }
 function installPackLayer(pack, kind, fc) {
   const store = pack.stores[kind];
   store.features = buildTWFeatures(fc);
-  if (kind === "muni") {
+  if (kind === "muni" || kind === "village") {
     computeRanks(store.features); // per-state area ranks
-    if (pack.popMap) applyPopToStore(store, pack.popMap);
+    const pm = kind === "muni" ? pack.popMap : pack.villagePopMap;
+    if (pm) applyPopToStore(store, pm);
   }
   store.overall = store.features.length ? overallBbox(store.features) : null;
   store.last = -1;
@@ -1471,22 +1478,22 @@ async function loadZctaEnvelope(pack) {
   }
 }
 
-async function loadPackPop(pack) {
-  const def = pack.pop;
+async function loadPackPop(pack, defKey, storeKind, mapKey) {
+  const def = pack[defKey];
   if (!def) return;
   try {
     const cached = await kvGet(def.key);
     if (cached) {
       pack.bytes += cached.length;
-      pack.popMap = buildPopMap(JSON.parse(cached));
+      pack[mapKey] = buildPopMap(JSON.parse(cached));
     } else {
       const fc = await fetchAllPages(def.url, POP_PARAMS, { where: def.where }, "pack");
       const s = JSON.stringify(fc);
       await kvSet(def.key, s).catch(() => {});
       pack.bytes += s.length;
-      pack.popMap = buildPopMap(fc);
+      pack[mapKey] = buildPopMap(fc);
     }
-    applyPopToStore(pack.stores.muni, pack.popMap);
+    applyPopToStore(pack.stores[storeKind], pack[mapKey]);
     if (lastFix) onFix(lastFix, true);
   } catch (e) {
     // population is an enhancement — the pack works without it
@@ -1538,7 +1545,8 @@ async function ensurePackLoaded(pack) {
     await Promise.all([
       ...Object.entries(pack.layers).map(([kind, def]) => loadPackLayer(pack, kind, def)),
       loadZctaEnvelope(pack),
-      loadPackPop(pack),
+      loadPackPop(pack, "pop", "muni", "popMap"),
+      loadPackPop(pack, "villagePop", "village", "villagePopMap"),
       loadPackSchoolDist(pack)
     ]);
     pack.loaded = true;
@@ -1696,7 +1704,7 @@ function labelPoint(item) {
 
 function drawNeighbors(feature) {
   const sig = feature && feature.selfRef
-    ? (feature.state || "") + "|" + feature.name : "";
+    ? (feature.state || "") + "|" + feature.name + "|" + (feature.hostRef ? feature.hostRef.name : "") : "";
   if (sig === nbrKey) return;
   nbrKey = sig;
   if (nbrLayer) { map.removeLayer(nbrLayer); nbrLayer = null; }
@@ -1709,10 +1717,14 @@ function drawNeighbors(feature) {
   nbrs.sort((a, b) => areaOf(b) - areaOf(a));
   const TINTS = ["#1f77b4", "#2ca02c", "#ff7f0e", "#9467bd", "#17becf", "#bcbd22", "#e377c2", "#8c564b"];
   let ti = 0;
+  // A village lies inside a town: outline that town too, unshaded so the
+  // shade doesn't cover the village itself.
+  const host = feature.hostRef;
+  if (host) nbrs.push(host);
   for (const o of nbrs) {
     const tint = TINTS[ti++ % TINTS.length];
     if (o.geo) L.geoJSON(o.geo, {
-      style: { color: "#0000EE", weight: 1.5, fillColor: tint, fillOpacity: 0.28, opacity: 0.9 },
+      style: { color: "#0000EE", weight: 1.5, fillColor: tint, fillOpacity: 0.28, fill: o !== host, opacity: 0.9 },
       interactive: false
     }).addTo(group);
     const mk = L.marker(labelPoint(o), {
@@ -1957,7 +1969,7 @@ function onFix(fix, silent) {
       const nyPack = STATE_PACKS.find(p => p.code === "NY");
       if (nyPack && nyPack.schoolDistStore) {
         const d = storeLookup(nyPack.schoolDistStore, lon, lat);
-        dl = nyDistrictLines(d, inNyc(lon, lat) ? null : nyPack.schoolsIndex);
+        dl = nyDistrictLines(d, inNyc(lon, lat, f.county) ? null : nyPack.schoolsIndex);
       }
     }
     const leg = storeLookup(CIVIC.leg, lon, lat);
@@ -1970,7 +1982,7 @@ function onFix(fix, silent) {
     highlight(f);
     recordVisit(f, lat, lon);
   } else {
-    townName.textContent = FEATURES.length ? "outside coverage (NJ · NY · NC)" : "locating…";
+    townName.textContent = FEATURES.length ? "outside coverage" : "locating…";
     const lines = [
       lat.toFixed(4) + ", " + lon.toFixed(4) +
         (FEATURES.length ? "" : " — waiting for boundary data") +
@@ -2044,6 +2056,7 @@ let CACHE_LAYERS = [
     for (const [kind, def] of Object.entries(p.layers)) {
       if (!seen.has(def.key)) { CACHE_LAYERS.push([p.code + " " + kind, def.key]); seen.add(def.key); }
     }
+    if (p.villagePop && !seen.has(p.villagePop.key)) { CACHE_LAYERS.push([p.code + " village population", p.villagePop.key]); seen.add(p.villagePop.key); }
     if (p.pop && !seen.has(p.pop.key)) { CACHE_LAYERS.push([p.code + " population", p.pop.key]); seen.add(p.pop.key); }
     if (p.schoolDist) {
       if (!seen.has(p.schoolDist.distKey)) { CACHE_LAYERS.push([p.code + " school districts", p.schoolDist.distKey]); seen.add(p.schoolDist.distKey); }

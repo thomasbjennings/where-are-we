@@ -13,7 +13,7 @@ It's a web page, not an App Store app. Nothing to download from a store, no acco
 The app only knows the places it has boundary data for:
 
 - **New Jersey**: towns, counties, ZIP codes, school districts and high schools, state legislative and congressional districts
-- **New York**: towns, cities, villages, counties, and school districts, plus neighborhoods in New York City
+- **New York**, including Long Island (Nassau and Suffolk): towns, cities, villages, counties, and school districts, plus neighborhoods in New York City
 - **Connecticut, Massachusetts, New Hampshire, Vermont, Maine, Pennsylvania, North Carolina, and Arizona**: towns, cities, and counties
 
 Anywhere else, it won't be able to name your town.
