@@ -182,14 +182,11 @@
   GEOID — a municipality whose boundaries changed since 2020 may show none.
   Connecticut's county line shows its planning regions — the state
   abolished county government, and those are its official county-equivalents.
-  Inside New York City, a neighborhood line appears, sourced from the city's
-  own 2020 Neighborhood Tabulation Areas — statistical polygons, not legal
-  boundaries; the city itself cautions they aren't definitive neighborhood
-  representations, which is why the line carries a [NYC statistical area]
-  marker and neighborhoods are never recorded in the visited list. Parks,
-  airports, and cemeteries drawn as their own tabulation areas are labeled
-  "area" rather than "neighborhood." Outside-NJ readings carry a [census boundary] marker, show area with
-  a statewide rank but no population yet, and skip the NJ-only school lines.
+  Inside New York City, the neighborhood is the headline and the red outline,
+  with the borough beneath. Neighborhoods come from the city's own 2020
+  Neighborhood Tabulation Areas — statistical polygons, not legal boundaries —
+  so the visited list records the borough, not the neighborhood. Outside-NJ readings carry a [census boundary] marker, show area with
+  a statewide rank, and 2020 census population where available.
   The "cache" link in the footer shows exactly what is stored on this device,
   layer by layer. All layers download once and
   are cached on this device; after that, answers work offline. The map needs a
@@ -292,7 +289,7 @@ const SHOW_CIVIC = false; // flip to true to re-enable leg/cong lines
 // ---- Neighborhood overlays: city-published statistical areas, NOT legal ----
 // NYC Dept of City Planning 2020 Neighborhood Tabulation Areas. DCP's own
 // caveat: NTAs "are not intended to definitively represent neighborhoods."
-// Displayed as an annotation line, never recorded in the visited list.
+// Shown as the headline and map outline; the visited list records the borough.
 const HOOD_OVERLAYS = [{
   id: "nyc",
   bbox: [-74.27, 40.48, -73.68, 40.94],
@@ -964,19 +961,11 @@ function buildHoodFeatures(fc, nameKeys, typeKeys) {
       name,
       htype: propAny(props, typeKeys),
       polys,
-      bbox: bboxOfRings(rawPolys.flat(1))
+      bbox: bboxOfRings(rawPolys.flat(1)),
+      geo: f
     });
   }
   return out;
-}
-
-/* Parks, airports, and cemeteries are drawn as their own NTAs (nonzero
-   NTAType) — calling LaGuardia a "neighborhood" would be wrong, so those get
-   the humbler label. */
-function hoodLine(h, marker) {
-  if (!h) return "";
-  const label = (h.htype && h.htype !== "0") ? "area: " : "neighborhood: ";
-  return label + h.name + " [" + marker + "]";
 }
 
 /* "Wake" → "Wake County", but Connecticut's county-equivalents are already
@@ -1171,11 +1160,11 @@ function composeLinesFound(f, zipStr, dl, legLabel, congLabel, accuracy, demo) {
   lines.push(f.county ? countyLabel(f.county) + ", " + st : st);
   for (const x of (f.extraLines || [])) lines.push(x);
   if (typeof f.pop === "number") {
-    lines.push("pop: " + f.pop.toLocaleString("en-US") +
+    lines.push((f.statPrefix || "") + "pop: " + f.pop.toLocaleString("en-US") +
       (f.popRank ? " (rank " + f.popRank + " of " + f.popOf + ")" : ""));
   }
   if (typeof f.sqmi === "number") {
-    lines.push("area: " + f.sqmi.toFixed(1) + " sq mi" +
+    lines.push((f.statPrefix || "") + "area: " + f.sqmi.toFixed(1) + " sq mi" +
       (f.sqmiRank ? " (rank " + f.sqmiRank + " of " + f.sqmiOf + ")" : ""));
   }
   if (zipStr) lines.push(zipStr);
@@ -1773,6 +1762,7 @@ function highlight(feature) {
     style: { color: "#CC0000", weight: 2.5, fillColor: "#CC0000", fillOpacity: 0.06 }
   }).addTo(map);
   drawNeighbors(feature);
+  currentLayer.bringToFront(); // red stays on top of shared borders
 }
 
 let follow = true;
@@ -1961,14 +1951,22 @@ function onFix(fix, silent) {
       ensureHoodLoaded(ov); // async; annotates on a later fix while loading
       if (ov.loaded && ov.store) {
         const h = storeLookup(ov.store, lon, lat);
-        if (h) f.extraLines = (f.extraLines || []).concat([hoodLine(h, ov.marker)]);
+        if (h) {
+          // Neighborhood is the headline and the map outline; the borough is
+          // still the legal place, and still what the visited list records.
+          f.extraLines = ["borough: " + f.name.replace(/ Borough$/, "")].concat(f.extraLines || []);
+          f.statPrefix = "borough ";
+          f.src = "neighborhood: " + ov.marker;
+          f.hood = { name: h.name, state: f.state, geo: h.geo,
+            selfRef: h, nbrSource: ov.store.features };
+        }
       }
       break;
     }
   }
   current = f;
   if (f) {
-    townName.textContent = f.name;
+    townName.textContent = f.hood ? f.hood.name : f.name;
     let dl = { dist: "", hs: "" };
     if (f.state === "NJ") {
       dl = districtLines(storeLookup(SD.u, lon, lat), storeLookup(SD.e, lon, lat),
@@ -1987,7 +1985,7 @@ function onFix(fix, silent) {
       leg ? leg.name : "", cong ? cong.name : "",
       accuracy, demoMode
     ));
-    highlight(f);
+    highlight(f.hood || f);
     recordVisit(f, lat, lon);
   } else {
     townName.textContent = !FEATURES.length ? "locating…" : pending ? "loading " + pending + " boundaries…" : "outside coverage";
