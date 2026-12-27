@@ -1015,9 +1015,15 @@ function buildPopMap(fc) {
         becomes the headline, with the surrounding town shown beneath.
    NC — municipalities cover slivers; everywhere else is legally
         unincorporated county territory, and the app says so. */
+function packReady(pack) {
+  return !!pack.stores && Object.values(pack.stores).every(s => s.ready);
+}
+
 function resolvePack(pack, lon, lat) {
   const S = pack.stores;
-  if (!S) return null;
+  // Wait for every boundary layer: answering from a partial set would name
+  // (and record) the wrong place, e.g. "unincorporated" before towns arrive.
+  if (!packReady(pack)) return null;
   const county = S.county ? storeLookup(S.county, lon, lat) : null;
   const muni = S.muni ? storeLookup(S.muni, lon, lat) : null;
   const village = S.village ? storeLookup(S.village, lon, lat) : null;
@@ -1436,6 +1442,7 @@ function installPackLayer(pack, kind, fc) {
   }
   store.overall = store.features.length ? overallBbox(store.features) : null;
   store.last = -1;
+  store.ready = true;
   if (lastFix) onFix(lastFix, true);
 }
 
@@ -1935,7 +1942,7 @@ function onFix(fix, silent) {
   const { lat, lon, accuracy } = fix;
   placeDot(lat, lon, accuracy);
   const nj = lookup(lon, lat);
-  let f = null;
+  let f = null, pending = "";
   if (nj) {
     f = Object.assign({}, nj, { state: "NJ", selfRef: nj, nbrSource: FEATURES });
   } else if (FEATURES.length) {
@@ -1945,6 +1952,7 @@ function onFix(fix, silent) {
       ensurePackLoaded(pack); // async; resolves on a later fix if still loading
       const r = resolvePack(pack, lon, lat);
       if (r) { f = r; break; }
+      if (pack.loading && !packReady(pack) && !pending) pending = pack.code;
     }
   }
   if (f) {
@@ -1982,7 +1990,7 @@ function onFix(fix, silent) {
     highlight(f);
     recordVisit(f, lat, lon);
   } else {
-    townName.textContent = FEATURES.length ? "outside coverage" : "locating…";
+    townName.textContent = !FEATURES.length ? "locating…" : pending ? "loading " + pending + " boundaries…" : "outside coverage";
     const lines = [
       lat.toFixed(4) + ", " + lon.toFixed(4) +
         (FEATURES.length ? "" : " — waiting for boundary data") +
