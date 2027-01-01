@@ -296,7 +296,9 @@ const HOOD_OVERLAYS = [{
   key: "nyc_nta:v1",
   urls: [
     "https://data.cityofnewyork.us/resource/9nt8-h7nd.geojson",
-    "https://data.cityofnewyork.us/resource/4hft-v355.geojson"
+    "https://data.cityofnewyork.us/resource/4hft-v355.geojson",
+    // City Planning's own map server, if the open-data feed comes back unusable
+    "https://services5.arcgis.com/GfwWNkhOj9bNBqoJ/arcgis/rest/services/NYC_Neighborhood_Tabulation_Areas_2020/FeatureServer/0/query"
   ],
   nameKeys: ["NTAName", "ntaname", "nta_name"],
   typeKeys: ["NTAType", "ntatype"],
@@ -1558,14 +1560,16 @@ async function ensurePackLoaded(pack) {
 let sHoods = "";
 function setHoodStatus(t) { sHoods = t; renderStatusAll(); }
 
-async function fetchSocrata(urls, label) {
+async function fetchSocrata(urls, label, usable) {
   let lastErr = null;
   for (const base of urls) {
     try {
       const features = [];
       let bytes = 0;
       for (let offset = 0; offset < 5000; offset += 1000) {
-        const resp = await fetch(base + "?$limit=1000&$offset=" + offset);
+        const resp = await fetch(base + (/\/query$/.test(base)
+          ? "?where=1%3D1&outFields=NTAName,NTAType&outSR=4326&f=geojson&geometryPrecision=5&resultRecordCount=1000&resultOffset=" + offset
+          : "?$limit=1000&$offset=" + offset));
         if (!resp.ok) throw new Error("HTTP " + resp.status);
         const text = await resp.text();
         bytes += text.length;
@@ -1575,10 +1579,9 @@ async function fetchSocrata(urls, label) {
         setHoodStatus(label + "… " + features.length + " · " + formatBytes(bytes));
         if (page.length < 1000) break;
       }
-      if (features.length) {
-        return { fc: { type: "FeatureCollection", features }, bytes };
-      }
-      lastErr = new Error("empty");
+      const fc = { type: "FeatureCollection", features };
+      if (usable(fc)) return { fc, bytes };
+      lastErr = new Error(features.length ? "no shapes in data" : "empty");
     } catch (e) { lastErr = e; }
   }
   throw lastErr || new Error("unavailable");
@@ -1598,12 +1601,14 @@ function installHood(ov, fc, bytes) {
 async function ensureHoodLoaded(ov) {
   if (ov.loaded || ov.loading) return;
   ov.loading = true;
+  // Rows can arrive without shapes or names: never keep or trust such a copy.
+  const usable = fc => buildHoodFeatures(fc, ov.nameKeys, ov.typeKeys).length > 0;
   try {
     const cached = await kvGet(ov.key);
-    if (cached) { installHood(ov, JSON.parse(cached), cached.length); return; }
+    if (cached && usable(JSON.parse(cached))) { installHood(ov, JSON.parse(cached), cached.length); return; }
   } catch (e) { /* network */ }
   try {
-    const got = await fetchSocrata(ov.urls, "NYC neighborhoods");
+    const got = await fetchSocrata(ov.urls, "NYC neighborhoods", usable);
     await kvSet(ov.key, JSON.stringify(got.fc)).catch(() => {});
     installHood(ov, got.fc, got.bytes);
   } catch (e) {
