@@ -334,6 +334,10 @@ const STATE_PACKS = [
     code: "NY",
     pop: { url: C20_PCS + "1/query", where: "STATE='36'", key: "ny_pop:v1" },
     villagePop: { url: C20_PCS + "4/query", where: "STATE='36'", key: "ny_vlgpop:v1" },
+    // Long Island hamlets: census designated places. Not municipalities, so
+    // they annotate the town and never become the headline or a visit.
+    hamlets: { url: TW_PCS + "5/query", where: "STATE='36'", key: "li_hamlet:v1",
+      geometry: "-73.78,40.53,-71.82,41.31", counties: ["nassau", "suffolk"] },
     // NYSED's own service (fresher + more precise than Census for this).
     schoolDist: {
       distUrl: "https://gisservices.its.ny.gov/arcgis/rest/services/NYS_Schools/FeatureServer/18/query",
@@ -1018,6 +1022,9 @@ function resolvePack(pack, lon, lat) {
   const county = S.county ? storeLookup(S.county, lon, lat) : null;
   const muni = S.muni ? storeLookup(S.muni, lon, lat) : null;
   const village = S.village ? storeLookup(S.village, lon, lat) : null;
+  const H = pack.hamletStore && county &&
+    pack.hamlets.counties.includes(county.base.toLowerCase()) ? pack.hamletStore : null;
+  const local = H ? S.village.features.concat(H.features) : null; // villages + hamlets
 
   // Overlay entity (NY villages, CT boroughs): headline it, show the host
   // town/city beneath — a resident is technically in both.
@@ -1038,10 +1045,11 @@ function resolvePack(pack, lon, lat) {
       src: "census boundary",
       extraLines,
       geo: village.geo,
-      selfRef: village, nbrSource: S.village.features, hostRef: muni
+      selfRef: village, nbrSource: local || S.village.features, hostRef: muni
     };
   }
   if (muni) {
+    const hamlet = H ? storeLookup(H, lon, lat) : null;
     return {
       name: muni.name,
       county: county ? county.base : "",
@@ -1051,8 +1059,9 @@ function resolvePack(pack, lon, lat) {
       sqmi: muni.sqmi,
       sqmiRank: muni.sqmiRank, sqmiOf: muni.sqmiOf,
       src: "census boundary",
-      extraLines: [],
+      extraLines: hamlet ? ["hamlet: " + hamlet.name + " [census area]"] : [],
       geo: muni.geo,
+      hamlet, localSource: local, statPrefix: hamlet ? "town " : "",
       selfRef: muni, nbrSource: S.muni.features
     };
   }
@@ -1102,6 +1111,39 @@ function buildNySchoolDistricts(fc) {
    district-polygon layer and its school-point layer (unlike NJ's district
    codes), so this joins on normalized district name instead — a best-effort
    match, not a verified key. */
+const DIST_SUFFIX = / (UNION FREE SCHOOL DISTRICT|UNION FREE|CENTRAL HIGH SCHOOL DISTRICT|ENLARGED CITY SCHOOL DISTRICT|CITY SCHOOL DISTRICT|CENTRAL SCHOOL DISTRICT|COMMON SCHOOL DISTRICT|SCHOOL DISTRICT|UFSD|CHSD|CSD|CITY SD|SD)$/;
+const distStem = k => k.replace(DIST_SUFFIX, "").trim();
+
+/* Exact name first; then the name without its "UFSD"/"CSD" ending, but only
+   when a single district has that name (some upstate names repeat). */
+function nySchoolsFor(idx, distName) {
+  const key = normDistrictKey(distName);
+  if (idx.has(key)) return idx.get(key);
+  const stem = distStem(key);
+  const hits = [...idx.keys()].filter(k => distStem(k) === stem);
+  return hits.length === 1 ? idx.get(hits[0]) : [];
+}
+
+/* Nassau's three central high school districts each sit on top of separate
+   elementary districts, and the state map returns only the elementary one. */
+const NASSAU_CHSD = [
+  { name: "Sewanhaka Central", re: /^(elmont|floral park|franklin square|new hyde park|sewanhaka)/i,
+    hs: ["Elmont Memorial", "Floral Park Memorial", "H. Frank Carey", "New Hyde Park Memorial", "Sewanhaka"] },
+  { name: "Bellmore-Merrick Central", re: /^(north )?(bellmore|merrick)/i,
+    hs: ["Calhoun", "Kennedy", "Mepham"] },
+  { name: "Valley Stream Central", re: /^valley stream/i,
+    hs: ["Valley Stream Central", "Valley Stream North", "Valley Stream South"] }
+];
+function nassauChsdLines(dist, county) {
+  if (!dist || (county || "").toLowerCase() !== "nassau") return null;
+  const c = NASSAU_CHSD.find(x => x.re.test(dist.name));
+  if (!c) return null;
+  const isHs = /high|sewanhaka|bellmore.merrick/i.test(dist.name);
+  return { dist: isHs ? "" : "elementary district: " + dist.name,
+    hsDist: "high school district: " + c.name,
+    hs: "high schools: " + c.hs.join(" · ") };
+}
+
 function buildNySchoolsIndex(fc) {
   const idx = new Map();
   for (const f of fc.features || []) {
@@ -1128,7 +1170,7 @@ function nyDistrictLines(dist, schoolsIdx) {
   if (!dist) return { dist: "", hs: "" };
   const line = "school district: " + dist.name;
   if (!schoolsIdx) return { dist: line, hs: "" };
-  const list = schoolsIdx.get(normDistrictKey(dist.name)) || [];
+  const list = nySchoolsFor(schoolsIdx, dist.name);
   if (!list.length) return { dist: line, hs: "" };
   if (list.length === 1) return { dist: line, hs: "high school: " + list[0] };
   const shown = list.slice(0, 3).join(" · ");
@@ -1171,6 +1213,7 @@ function composeLinesFound(f, zipStr, dl, legLabel, congLabel, accuracy, demo) {
   }
   if (zipStr) lines.push(zipStr);
   if (dl.dist) lines.push(dl.dist);
+  if (dl.hsDist) lines.push(dl.hsDist);
   if (dl.hs) lines.push(dl.hs);
   if (legLabel) lines.push("legislative district: " + legLabel);
   if (congLabel) lines.push("congressional district: " + congLabel);
@@ -1498,6 +1541,33 @@ async function loadPackPop(pack, defKey, storeKind, mapKey) {
   }
 }
 
+async function loadPackHamlets(pack) {
+  const def = pack.hamlets;
+  if (!def) return;
+  try {
+    const cached = await kvGet(def.key);
+    let fc, n;
+    if (cached) { fc = JSON.parse(cached); n = cached.length; }
+    else {
+      fc = await fetchAllPages(def.url, TW_PARAMS, { where: def.where, geometry: def.geometry,
+        geometryType: "esriGeometryEnvelope", inSR: "4326", spatialRel: "esriSpatialRelIntersects" }, "pack");
+      if (!fc.features.length) return;
+      const str = JSON.stringify(fc);
+      n = str.length;
+      await kvSet(def.key, str).catch(() => {});
+    }
+    pack.bytes += n;
+    const store = makeStore();
+    store.features = buildTWFeatures(fc);
+    for (const h of store.features) h.name = h.base; // drop the census "CDP" suffix
+    store.overall = store.features.length ? overallBbox(store.features) : null;
+    pack.hamletStore = store;
+    if (lastFix) onFix(lastFix, true);
+  } catch (e) {
+    // hamlets are an enhancement — the pack works without them
+  }
+}
+
 async function loadPackSchoolDist(pack) {
   const def = pack.schoolDist;
   if (!def) return;
@@ -1545,6 +1615,7 @@ async function ensurePackLoaded(pack) {
       loadZctaEnvelope(pack),
       loadPackPop(pack, "pop", "muni", "popMap"),
       loadPackPop(pack, "villagePop", "village", "villagePopMap"),
+      loadPackHamlets(pack),
       loadPackSchoolDist(pack)
     ]);
     pack.loaded = true;
@@ -1705,7 +1776,8 @@ function labelPoint(item) {
 
 function drawNeighbors(feature) {
   const sig = feature && feature.selfRef
-    ? (feature.state || "") + "|" + feature.name + "|" + (feature.hostRef ? feature.hostRef.name : "") : "";
+    ? (feature.state || "") + "|" + feature.name + "|" + (feature.hostRef ? feature.hostRef.name : "") + "|" +
+      (feature.hamlet ? feature.hamlet.name : "") + "|" + feature.nbrSource.length : "";
   if (sig === nbrKey) return;
   nbrKey = sig;
   if (nbrLayer) { map.removeLayer(nbrLayer); nbrLayer = null; }
@@ -1713,6 +1785,11 @@ function drawNeighbors(feature) {
   const group = L.layerGroup();
   nbrLabels = [];
   const nbrs = adjoining(feature.selfRef, feature.nbrSource);
+  // In a hamlet: dashed red around it, and its village/hamlet neighbors shaded.
+  const own = feature.hamlet;
+  if (own) {
+    nbrs.push(...adjoining(own, feature.localSource));
+  }
   // bigger towns get label priority when names collide
   const areaOf = o => (o.bbox[2] - o.bbox[0]) * (o.bbox[3] - o.bbox[1]);
   nbrs.sort((a, b) => areaOf(b) - areaOf(a));
@@ -1738,6 +1815,8 @@ function drawNeighbors(feature) {
     }).addTo(group);
     nbrLabels.push(mk);
   }
+  if (own) L.geoJSON(own.geo, { interactive: false,
+    style: { color: "#CC0000", weight: 2.5, dashArray: "6 4", fill: false } }).addTo(group);
   nbrLayer = group.addTo(map);
   layoutLabels();
 }
@@ -1980,7 +2059,7 @@ function onFix(fix, silent) {
       const nyPack = STATE_PACKS.find(p => p.code === "NY");
       if (nyPack && nyPack.schoolDistStore) {
         const d = storeLookup(nyPack.schoolDistStore, lon, lat);
-        dl = nyDistrictLines(d, inNyc(lon, lat, f.county) ? null : nyPack.schoolsIndex);
+        dl = nassauChsdLines(d, f.county) || nyDistrictLines(d, inNyc(lon, lat, f.county) ? null : nyPack.schoolsIndex);
       }
     }
     const leg = storeLookup(CIVIC.leg, lon, lat);
@@ -2068,6 +2147,7 @@ let CACHE_LAYERS = [
       if (!seen.has(def.key)) { CACHE_LAYERS.push([p.code + " " + kind, def.key]); seen.add(def.key); }
     }
     if (p.villagePop && !seen.has(p.villagePop.key)) { CACHE_LAYERS.push([p.code + " village population", p.villagePop.key]); seen.add(p.villagePop.key); }
+    if (p.hamlets && !seen.has(p.hamlets.key)) { CACHE_LAYERS.push(["Long Island hamlets", p.hamlets.key]); seen.add(p.hamlets.key); }
     if (p.pop && !seen.has(p.pop.key)) { CACHE_LAYERS.push([p.code + " population", p.pop.key]); seen.add(p.pop.key); }
     if (p.schoolDist) {
       if (!seen.has(p.schoolDist.distKey)) { CACHE_LAYERS.push([p.code + " school districts", p.schoolDist.distKey]); seen.add(p.schoolDist.distKey); }
